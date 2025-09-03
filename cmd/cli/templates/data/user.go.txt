@@ -1,0 +1,188 @@
+package data
+
+import (
+	"errors"
+	"time"
+
+	up "github.com/upper/db/v4"
+	"golang.org/x/crypto/bcrypt"
+)
+
+type User struct {
+	ID        int       `db:"id,omitempty"`
+	FirstName string    `db:"first_name"`
+	LastName  string    `db:"last_name"`
+	Email     string    `db:"email"`
+	Active    int       `db:"user_active"`
+	Password  string    `db:"password"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+	Token     Token     `db:"-"`
+}
+
+// Table returns the name of the database table associated with the User struct.
+func (u *User) Table() string {
+	return "users"
+}
+
+// GetAll retrieves all User records from the database and orders them by the "last_name" field.
+func (u *User) GetAll() ([]*User, error) {
+	collection := upper.Collection(u.Table())
+
+	var all []*User
+
+	res := collection.Find().OrderBy("last_name")
+	err := res.All(&all)
+	if err != nil {
+		return nil, err
+	}
+
+	return all, nil
+}
+
+// GetByEmail retrieves a User record by their email address from the database.
+// It also fetches the related Token if it exists and is valid (not expired).
+// Returns the User with the associated Token or an error if any step fails.
+func (u *User) GetByEmail(email string) (*User, error) {
+	var theUser User
+	collection := upper.Collection(u.Table())
+	res := collection.Find(up.Cond{"email =": email})
+	err := res.One(&theUser)
+	if err != nil {
+		return nil, err
+	}
+
+	var token Token
+	collection = upper.Collection(token.Table())
+	res = collection.Find(up.Cond{"user_id =": theUser.ID, "expiry >": time.Now()}).OrderBy("created_at desc")
+	err = res.One(&token)
+	if err != nil {
+		if err != up.ErrNilRecord && err != up.ErrNoMoreRows {
+			return nil, err
+		}
+	}
+
+	theUser.Token = token
+
+	return &theUser, nil
+}
+
+// Get retrieves a User record by its ID from the database, including its associated Token if available.
+func (u *User) Get(id int) (*User, error) {
+	var theUser User
+	collection := upper.Collection(u.Table())
+	res := collection.Find(up.Cond{"id =": id})
+	err := res.One(&theUser)
+	if err != nil {
+		return nil, err
+	}
+
+	var token Token
+	collection = upper.Collection(token.Table())
+	res = collection.Find(up.Cond{"user_id =": theUser.ID, "expiry >": time.Now()}).OrderBy("created_at desc")
+	err = res.One(&token)
+	if err != nil {
+		if err != up.ErrNilRecord && err != up.ErrNoMoreRows {
+			return nil, err
+		}
+	}
+
+	theUser.Token = token
+
+	return &theUser, nil
+}
+
+// Update modifies an existing User record in the database with the provided data and updates the "updated_at" field.
+func (u *User) Update(theUser User) error {
+	theUser.UpdatedAt = time.Now()
+	collection := upper.Collection(u.Table())
+	res := collection.Find(theUser.ID)
+	err := res.Update(&theUser)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Delete removes a User record from the database by its ID. Returns an error if the deletion operation fails.
+func (u *User) Delete(id int) error {
+	collection := upper.Collection(u.Table())
+	res := collection.Find(id)
+	err := res.Delete()
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Insert adds a new User record into the database and returns the inserted record's ID or an error if the operation fails.
+func (u *User) Insert(theUser User) (int, error) {
+	newHash, err := bcrypt.GenerateFromPassword([]byte(theUser.Password), 12)
+	if err != nil {
+		return 0, err
+	}
+
+	theUser.CreatedAt = time.Now()
+	theUser.UpdatedAt = time.Now()
+	theUser.Password = string(newHash)
+
+	collection := upper.Collection(u.Table())
+	res, err := collection.Insert(&theUser)
+	if err != nil {
+		return 0, err
+	}
+
+	id := getInsertId(res.ID())
+
+	return id, nil
+}
+
+// ResetPassword updates the password for a user identified by their ID, hashing the new password securely.
+func (u *User) ResetPassword(id int, password string) error {
+	newHash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+	if err != nil {
+		return err
+	}
+
+	theUser, err := u.Get(id)
+	if err != nil {
+		return err
+	}
+
+	u.Password = string(newHash)
+
+	err = theUser.Update(*u)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// PasswordMatches checks if the provided plain text password matches the hashed password stored in the User struct.
+// Returns true if the passwords match, false if they do not, or an error if the comparison fails.
+func (u *User) PasswordMatches(plainText string) (bool, error) {
+	err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(plainText))
+	if err != nil {
+		switch {
+		case errors.Is(err, bcrypt.ErrMismatchedHashAndPassword):
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+// CheckForRememberToken verifies if a given remember token exists for a user with the specified ID in the database.
+func (u *User) CheckForRememberToken(id int, token string) bool {
+	var rememberToken RememberToken
+	rt := RememberToken{}
+	collection := upper.Collection(rt.Table())
+	res := collection.Find(up.Cond{"user_id": id, "remember_token": token})
+	err := res.One(&rememberToken)
+	return err == nil
+}
